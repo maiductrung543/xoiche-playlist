@@ -1,4 +1,3 @@
-
 module.exports = async function handler(req, res) {
     // 1. Cấu hình CORS và Header
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -12,23 +11,27 @@ module.exports = async function handler(req, res) {
     }
 
     const groupTitle = "Xôi Chè TV";
-    const fallbackM3U = `#EXTM3U\n\n#EXTINF:-1 group-title="${groupTitle}", Không tìm thấy trận đấu nào hoặc trang đích phản hồi chậm.\nhttp://invalid`;
+    const FETCH_TIMEOUT = 12000;
+
+    function buildFallbackM3U(reason = "Không tìm thấy trận đấu nào hoặc trang đích phản hồi chậm.") {
+        return `#EXTM3U\n\n#EXTINF:-1 group-title="${groupTitle}", ${reason}\nhttp://invalid`;
+    }
 
     try {
         const TARGET_URL = "https://xoiche.live";
-        
+
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 7000);
+        const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
 
         let response;
         try {
             response = await fetch(TARGET_URL, {
                 signal: controller.signal,
+                redirect: 'follow',
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
                     'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
-                    'Accept-Encoding': 'gzip, deflate, br',
                     'Referer': 'https://xoiche.live/',
                     'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
                     'Sec-Ch-Ua-Mobile': '?0',
@@ -42,16 +45,22 @@ module.exports = async function handler(req, res) {
             });
         } catch (fetchError) {
             clearTimeout(timeoutId);
-            return res.end(fallbackM3U);
+            const reason = fetchError?.name === 'AbortError'
+                ? "Trang đích phản hồi chậm (quá thời gian chờ)."
+                : `Lỗi kết nối tới trang đích (${fetchError?.message || 'network error'}).`;
+            return res.end(buildFallbackM3U(reason));
         }
         clearTimeout(timeoutId);
 
         if (!response.ok) {
-            return res.end(`#EXTM3U\n`);
+            return res.end(buildFallbackM3U(`Trang đích trả về mã lỗi HTTP ${response.status}.`));
         }
 
         const html = await response.text();
-        
+        if (!html || html.trim().length < 100) {
+            return res.end(buildFallbackM3U("Nội dung HTML từ trang đích rỗng hoặc bất thường."));
+        }
+
         const blvStreamMap = {
             "KaKa": "https://luong.phaohoa.live/live/phaohoa7/index.m3u8",
             "Tiểu Mây": "https://luong.phaohoa.live/live/phaohoa9/index.m3u8",
@@ -86,39 +95,43 @@ module.exports = async function handler(req, res) {
             "LIGA DE EXPANSION MX", "DE EXPANSION MX", "EXPANSION MX", "EXPANSION",
             "J-LEAGUE CUP", "LEAGUE CUP", "J.LEAGUE CUP",
             "COPA", "WOMEN'S", "WOMEN",
-            "A-LEAGUE MEN", "A-LEAGUE", "EFELER LIGI THỔ NHĨ KỲ NAM", "EFELER LIGI", 
-            "BA LAN NAM", "BA LAN NỮ", "BA LAN", "PLUSLIGA", 
+            "A-LEAGUE MEN", "A-LEAGUE", "EFELER LIGI THỔ NHĨ KỲ NAM", "EFELER LIGI",
+            "BA LAN NAM", "BA LAN NỮ", "BA LAN", "PLUSLIGA",
             "AFC CHALLENGE LEAGUE", "CHALLENGE LEAGUE", "PRIMERA A", "LIGA 1", "LIGA 2",
             "SAUDI LEAGUE", "SAUDI PRO LEAGUE", "LIGA IU", "LIGA I", "LIGA II", "LIGA MX", "LIGA",
-            "AFRICA CUP OF NATIONS QUALIFICATION", "AFRICA CUP OF NATIONS QUALIFIERS", "AFRICA CUP OF NATIONS", 
-            "AFCON QUALIFICATION", "AFCON QUALIFIERS", "AFCON", "WORLD CUP QUALIFICATION", "WORLD CUP QUALIFIERS", 
-            "WC QUALIFICATION", "WC QUALIFIERS", "UEFA EURO QUALIFICATION", "EURO QUALIFICATION", 
-            "UEFA NATIONS LEAGUE", "NATIONS LEAGUE", "SULTANLAR LIGI NỮ", "SULTANLAR LIGI", 
+            "AFRICA CUP OF NATIONS QUALIFICATION", "AFRICA CUP OF NATIONS QUALIFIERS", "AFRICA CUP OF NATIONS",
+            "AFCON QUALIFICATION", "AFCON QUALIFIERS", "AFCON", "WORLD CUP QUALIFICATION", "WORLD CUP QUALIFIERS",
+            "WC QUALIFICATION", "WC QUALIFIERS", "UEFA EURO QUALIFICATION", "EURO QUALIFICATION",
+            "UEFA NATIONS LEAGUE", "NATIONS LEAGUE", "SULTANLAR LIGI NỮ", "SULTANLAR LIGI",
             "SV.LEAGUE NHẬT BẢN", "SV.LEAGUE", "SERIE A1 Ý", "SERIE A1", "TAURON LIGA BA LAN NỮ", "TAURON LIGA",
-            "ELITESERIEN", "INDIAN SUPER LEAGUE", "SUPER LEAGUE", "ACL ELITE", "ELITE", "UEFA", "AFC", 
+            "ELITESERIEN", "INDIAN SUPER LEAGUE", "SUPER LEAGUE", "ACL ELITE", "ELITE", "UEFA", "AFC",
             "CÚP VÙNG VỊNH", "CUP VÙNG VỊNH", "GULF CUP", "CÚP QUỐC GIA", "CUP QUỐC GIA", "NATIONAL CUP",
             "ASIAD WOMEN", "ASIAD U23", "ASIAD", "ASIAN GAMES", "FF ASEAN CUP", "ASEAN CUP", "AFF CUP",
             "GIAO HỮU QT", "GIAO HỮU QUỐC TẾ", "GIAO HỮU CLB", "GIAO HỮU", "CLUB FRIENDLIES", "FRIENDLY",
             "V-LEAGUE 1", "V-LEAGUE 2", "V-LEAGUE", "V.LEAGUE 1", "V.LEAGUE 2", "V.LEAGUE",
-            "PREMIER LEAGUE", "NGOẠI HẠNG ANH", "LA LIGA 2", "LA LIGA", "SERIE B", "SERIE A", 
-            "BUNDESLIGA 2", "BUNDESLIGA", "LIGUE 2", "LIGUE 1", "CHAMPIONS LEAGUE", "CÚP C1", 
-            "EUROPA LEAGUE", "CÚP C2", "CONFERENCE LEAGUE", "CÚP C3", "CÚP C4", "AFC CHAMPIONS LEAGUE", 
-            "AFC CUP", "FA CUP", "CARABAO CUP", "CÚP NHÀ VUA", "COPPA ITALIA", "MLS", 
+            "PREMIER LEAGUE", "NGOẠI HẠNG ANH", "LA LIGA 2", "LA LIGA", "SERIE B", "SERIE A",
+            "BUNDESLIGA 2", "BUNDESLIGA", "LIGUE 2", "LIGUE 1", "CHAMPIONS LEAGUE", "CÚP C1",
+            "EUROPA LEAGUE", "CÚP C2", "CONFERENCE LEAGUE", "CÚP C3", "CÚP C4", "AFC CHAMPIONS LEAGUE",
+            "AFC CUP", "FA CUP", "CARABAO CUP", "CÚP NHÀ VUA", "COPPA ITALIA", "MLS",
             "WORLD CUP", "FIFA WORLD CUP", "COPPA AMERICA", "EURO", "SIÊU CÚP", "SUPER CUP",
-            "CÚP LIÊN ĐOÀN", "CUP LIÊN ĐOÀN", "HẠNG NHẤT ANH", "CHAMPIONSHIP", "J-LEAGUE", "J1 LEAGUE", 
-            "K-LEAGUE", "THAI LEAGUE", "EREDIVISIE", "PRIMEIRA LIGA", "SPA D1", "SPA D2", "SPA D3", 
+            "CÚP LIÊN ĐOÀN", "CUP LIÊN ĐOÀN", "HẠNG NHẤT ANH", "CHAMPIONSHIP", "J-LEAGUE", "J1 LEAGUE",
+            "K-LEAGUE", "THAI LEAGUE", "EREDIVISIE", "PRIMEIRA LIGA", "SPA D1", "SPA D2", "SPA D3",
             "ENG PR", "ENG CH", "ENG D1", "ENG D2", "ITA A", "ITA B", "GER 1", "GER 2", "FRA 1", "FRA 2"
         ];
 
         const teamAliasMap = {
             "mân đàn": "Manchester Utd",
-            "man đỏ": "Manchester Utd"
+            "man đỏ": "Manchester Utd",
+            "man utd": "Manchester Utd",
+            "manchester united": "Manchester Utd",
+            "man city": "Manchester City",
+            "manchester city": "Manchester City"
         };
 
         let mainSiteLogo = "https://cdn-icons-png.flaticon.com/512/8112/8112602.png";
         const logoMatch = html.match(/<img[^>]+src=["']([^"']*logo[^"']*)["'][^>]*>/i);
         if (logoMatch && logoMatch[1] && !logoMatch[1].includes('svg')) {
-            let src = logoMatch[1];
+            const src = logoMatch[1];
             mainSiteLogo = src.startsWith('http') ? src : TARGET_URL + (src.startsWith('/') ? '' : '/') + src;
         }
 
@@ -137,7 +150,7 @@ module.exports = async function handler(req, res) {
 
         function ultraClean(str) {
             if (!str) return "";
-            let cleaned = decodeHTMLEntities(str);
+            const cleaned = decodeHTMLEntities(str);
             return cleaned
                 .replace(/^\s*\d+;\s*/g, '')
                 .replace(/^[a-z]+;\s*/gi, '')
@@ -148,6 +161,9 @@ module.exports = async function handler(req, res) {
                 .trim();
         }
 
+        const sortedLeaguesDesc = KNOWN_LEAGUES.slice().sort((x, y) => y.length - x.length);
+        const sortedBlvsDesc = Object.keys(blvStreamMap).sort((x, y) => y.length - x.length);
+
         function extractCleanTeam(teamStr) {
             if (!teamStr) return "";
             let clean = decodeHTMLEntities(teamStr);
@@ -156,10 +172,9 @@ module.exports = async function handler(req, res) {
             let modified;
             do {
                 modified = clean;
-                const sortedLeagues = KNOWN_LEAGUES.slice().sort((x, y) => y.length - x.length);
-                for (let lg of sortedLeagues) {
-                    let escapeLg = lg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    let regexLg = new RegExp(`^\\s*${escapeLg}\\s*`, "gi");
+                for (const lg of sortedLeaguesDesc) {
+                    const escapeLg = lg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const regexLg = new RegExp(`^\\s*${escapeLg}\\s*`, "gi");
                     if (regexLg.test(clean)) {
                         clean = clean.replace(regexLg, '');
                         break;
@@ -171,14 +186,14 @@ module.exports = async function handler(req, res) {
             clean = ultraClean(clean);
 
             const lowerClean = clean.toLowerCase();
-            for (let alias in teamAliasMap) {
+            for (const alias in teamAliasMap) {
                 if (lowerClean === alias || lowerClean.includes(alias)) {
                     clean = teamAliasMap[alias];
                     break;
                 }
             }
 
-            clean = clean.replace(/^[W|M]\s+/i, '');
+            clean = clean.replace(/^[WM]\s+/i, '');
             clean = clean.replace(/^\d{1,2}[:\-]?\d{0,2}\s*/g, '');
             clean = clean.replace(/\bBLV\b/gi, '');
             clean = clean.replace(/^AD\s+/i, '');
@@ -189,32 +204,31 @@ module.exports = async function handler(req, res) {
         const matchDict = {};
 
         function addMatchToDict(href, team1Raw, team2Raw, timeVal, dateVal, blvNameRaw) {
-            let team1 = extractCleanTeam(team1Raw);
-            let team2 = extractCleanTeam(team2Raw);
-            
+            const team1 = extractCleanTeam(team1Raw);
+            const team2 = extractCleanTeam(team2Raw);
+
             if (!team1 || !team2) return;
             if (team1.toLowerCase().includes("xôi chè") || team2.toLowerCase().includes("xôi chè") ||
                 team1.toLowerCase().includes("rights reserved") || team2.toLowerCase().includes("rights reserved")) {
                 return;
             }
 
-            let timeDisplay = timeVal || "";
-            let dateDisplay = dateVal ? dateVal.replace('-', '/') : "";
+            const timeDisplay = timeVal || "";
+            const dateDisplay = dateVal ? dateVal.replace('-', '/') : "";
             let timeDateDisplay = "";
 
             if (timeDisplay && dateDisplay) timeDateDisplay = `${timeDisplay} - ${dateDisplay}`;
             else if (timeDisplay) timeDateDisplay = timeDisplay;
             else if (dateDisplay) timeDateDisplay = dateDisplay;
 
-            let foundBlvs = [];
+            const foundBlvs = [];
             if (blvNameRaw) {
-                let cleanBlv = blvNameRaw.replace(/BLV\s*/gi, '').trim();
-                const sortedBlvs = Object.keys(blvStreamMap).sort((x, y) => y.length - x.length);
-                for (let b of sortedBlvs) {
-                    let escB = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    let regexCheck = new RegExp(`(^|\\s)(${escB})(?=$|\\s|[.,!?])`, "gi");
+                const cleanBlv = blvNameRaw.replace(/BLV\s*/gi, '').trim();
+                for (const b of sortedBlvsDesc) {
+                    const escB = b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const regexCheck = new RegExp(`(^|\\s)(${escB})(?=$|\\s|[.,!?])`, "gi");
                     if (regexCheck.test(cleanBlv)) {
-                        let stdName = (b === "Gà") ? "Gà Rừng" : (b === "Pháo") ? "Pháo Thủ" : b;
+                        const stdName = (b === "Gà") ? "Gà Rừng" : (b === "Pháo") ? "Pháo Thủ" : b;
                         if (!foundBlvs.includes(stdName)) foundBlvs.push(stdName);
                     }
                 }
@@ -225,14 +239,14 @@ module.exports = async function handler(req, res) {
             const fullUrl = href ? (href.startsWith('http') ? href : (href.startsWith('/') ? TARGET_URL + href : TARGET_URL + '/' + href)) : TARGET_URL;
 
             if (!matchDict[dictKey]) {
-                matchDict[dictKey] = { 
-                    timeDate: timeDateDisplay, 
+                matchDict[dictKey] = {
+                    timeDate: timeDateDisplay,
                     teams: formattedTeams,
-                    blvs: foundBlvs, 
-                    fallbackUrl: fullUrl 
+                    blvs: foundBlvs,
+                    fallbackUrl: fullUrl
                 };
             } else {
-                for (let b of foundBlvs) {
+                for (const b of foundBlvs) {
                     if (!matchDict[dictKey].blvs.includes(b)) matchDict[dictKey].blvs.push(b);
                 }
             }
@@ -251,16 +265,16 @@ module.exports = async function handler(req, res) {
                             blvInput = blvInput.map(c => typeof c === 'string' ? c : (c.name || '')).join(" + ");
                         }
                         addMatchToDict(
-                            obj.slug ? `/tran-dau/${obj.slug}` : (obj.id ? `/tran-dau/${obj.id}` : '/'), 
-                            obj.home_name, 
-                            obj.away_name, 
-                            obj.match_time || obj.time, 
-                            obj.match_date || obj.date, 
+                            obj.slug ? `/tran-dau/${obj.slug}` : (obj.id ? `/tran-dau/${obj.id}` : '/'),
+                            obj.home_name,
+                            obj.away_name,
+                            obj.match_time || obj.time,
+                            obj.match_date || obj.date,
                             blvInput
                         );
                     }
-                    for (let key in obj) {
-                        if (obj.hasOwnProperty(key)) {
+                    for (const key in obj) {
+                        if (Object.prototype.hasOwnProperty.call(obj, key)) {
                             findMatchesRecursive(obj[key]);
                         }
                     }
@@ -271,17 +285,17 @@ module.exports = async function handler(req, res) {
             } catch (e) {}
         }
 
-        // 2. Quét thẻ <a> HTML (Đã sửa lỗi quét nhầm ký tự bên trong tên đội)
+        // 2. Quét thẻ <a> HTML
         const blockRegex = /<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)<\/a>/gis;
         let match;
         while ((match = blockRegex.exec(html)) !== null) {
             const href = match[1];
-            let rawText = decodeHTMLEntities(match[2].replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+            const rawText = decodeHTMLEntities(match[2].replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 
-            let timeMatch = rawText.match(/\b([0-1]?[0-9]|2[0-3]):([0-5][0-9])\b/);
-            let dateMatch = rawText.match(/\b(\d{1,2})[/-\s](\d{1,2})\b/);
-            let timeStr = timeMatch ? timeMatch[0] : "";
-            let dateStr = dateMatch ? `${dateMatch[1]}/${dateMatch[2]}` : "";
+            const timeMatch = rawText.match(/\b([0-1]?[0-9]|2[0-3]):([0-5][0-9])\b/);
+            const dateMatch = rawText.match(/\b(\d{1,2})[/-\s](\d{1,2})\b/);
+            const timeStr = timeMatch ? timeMatch[0] : "";
+            const dateStr = dateMatch ? `${dateMatch[1]}/${dateMatch[2]}` : "";
 
             let text = rawText;
             if (timeStr) text = text.replace(timeStr, ' ');
@@ -297,10 +311,9 @@ module.exports = async function handler(req, res) {
             let textModified;
             do {
                 textModified = text;
-                const sortedLeagues = KNOWN_LEAGUES.slice().sort((x, y) => y.length - x.length);
-                for (let lg of sortedLeagues) {
-                    let escapeLg = lg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    let reg = new RegExp(`${escapeLg}`, "gi");
+                for (const lg of sortedLeaguesDesc) {
+                    const escapeLg = lg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    const reg = new RegExp(`${escapeLg}`, "gi");
                     if (reg.test(text)) {
                         text = text.replace(reg, ' ');
                         break;
@@ -308,27 +321,25 @@ module.exports = async function handler(req, res) {
                 }
             } while (text !== textModified);
 
-            // GOM TẤT CẢ BLV KHỚP (SỬ DỤNG RANH GIỚI TỪ ĐỂ KHÔNG BẮT DÍNH VÀO TÊN ĐỘI)
-            let foundBlvsArr = [];
-            const sortedBlvs = Object.keys(blvStreamMap).sort((x, y) => y.length - x.length);
-            for (let blv of sortedBlvs) {
-                let escapeBlv = blv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                let regex = new RegExp(`(^|\\s)(?:BLV\\s*)?(${escapeBlv})(?=$|\\s|[.,!?])`, "gi");
+            const foundBlvsArr = [];
+            for (const blv of sortedBlvsDesc) {
+                const escapeBlv = blv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const regex = new RegExp(`(^|\\s)(?:BLV\\s*)?(${escapeBlv})(?=$|\\s|[.,!?])`, "gi");
                 if (regex.test(text)) {
                     if (!foundBlvsArr.includes(blv)) {
                         foundBlvsArr.push(blv);
                     }
-                    text = text.replace(regex, '$1'); 
+                    text = text.replace(regex, '$1');
                 }
             }
-            let foundBlvCombined = foundBlvsArr.join(" + ");
+            const foundBlvCombined = foundBlvsArr.join(" + ");
 
             const garbageWords = ["Nghỉ giữa hiệp", "Nghỉ giữa trận", "Đang diễn ra", "Đang đá", "Hiệp 1", "Hiệp 2", "HT", "FT", "CƯỢC", "FB88", "8Xbet", "SV368", "Nhà đài", "Tất cả", "Trận hot", "BLV"];
-            for (let g of garbageWords) {
+            for (const g of garbageWords) {
                 text = text.replace(new RegExp(`(^|\\s)${g}(\\s|$)`, "ig"), ' ');
             }
 
-            let parts = text.split('VS').map(p => ultraClean(p)).filter(p => p.length > 0);
+            const parts = text.split('VS').map(p => ultraClean(p)).filter(p => p.length > 0);
             if (parts.length >= 2) {
                 addMatchToDict(href, parts[0], parts[1], timeStr, dateStr, foundBlvCombined);
             }
@@ -337,27 +348,29 @@ module.exports = async function handler(req, res) {
         const results = [];
         const vlcOpt = "#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
 
-        for (let key in matchDict) {
+        for (const key in matchDict) {
             const data = matchDict[key];
             const timeStr = data.timeDate ? `[${data.timeDate}] ` : "";
+            const isHot = data.blvs.length >= 4;
+            const hotPrefix = isHot ? "🔥 " : "";
 
             if (data.blvs.length > 0) {
                 data.blvs.forEach(blv => {
                     const streamUrl = blvStreamMap[blv] || data.fallbackUrl;
-                    results.push(`#EXTINF:-1 group-title="${groupTitle}" tvg-logo="${mainSiteLogo}", ${timeStr}${data.teams} (BLV ${blv})\n${vlcOpt}\n${streamUrl}`);
+                    results.push(`#EXTINF:-1 group-title="${groupTitle}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timeStr}${data.teams} (BLV ${blv})\n${vlcOpt}\n${streamUrl}`);
                 });
             } else {
-                results.push(`#EXTINF:-1 group-title="${groupTitle}" tvg-logo="${mainSiteLogo}", ${timeStr}${data.teams}\n${vlcOpt}\n${data.fallbackUrl}`);
+                results.push(`#EXTINF:-1 group-title="${groupTitle}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timeStr}${data.teams}\n${vlcOpt}\n${data.fallbackUrl}`);
             }
         }
 
-        const finalM3U = results.length === 0 
-            ? `#EXTM3U\n\n#EXTINF:-1 group-title="${groupTitle}", Không tìm thấy trận đấu nào.\nhttp://invalid` 
-            : "#EXTM3U\n\n" + results.join("\n\n");
+        if (results.length === 0) {
+            return res.end(buildFallbackM3U("Không bóc tách được trận đấu nào từ trang đích."));
+        }
 
-        return res.end(finalM3U);
+        return res.end("#EXTM3U\n\n" + results.join("\n\n"));
 
     } catch (error) {
-        return res.end(fallbackM3U);
+        return res.end(buildFallbackM3U(`Lỗi xử lý nội bộ: ${error?.message || 'unknown'}`));
     }
 };
