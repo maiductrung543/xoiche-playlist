@@ -1,5 +1,9 @@
 const TARGET_URL = "https://xoiche.live";
-const FETCH_TIMEOUT_MS = 7000;
+const FETCH_TIMEOUT_MS = 8500;
+const RETRY_TIMEOUT_MS = 4000;
+const MAX_RETRIES = 1;
+const STALE_FALLBACK_MAX_AGE_MS = 20 * 60 * 1000; // 20 phút
+
 const DEFAULT_GROUP_TITLE = "Xôi Chè TV";
 const DEFAULT_LOGO = "https://cdn-icons-png.flaticon.com/512/8112/8112602.png";
 const VLC_USER_AGENT =
@@ -78,6 +82,26 @@ const GARBAGE_WORDS = [
     "Hiệp 1", "Hiệp 2", "HT", "FT", "CƯỢC", "FB88", "8Xbet", "SV368",
     "Nhà đài", "Tất cả", "Trận hot", "BLV"
 ];
+
+const REQUEST_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Referer': 'https://xoiche.live/',
+    'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': '"Windows"',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-User': '?1',
+    'Upgrade-Insecure-Request': '1'
+};
+
+// Cache tạm trong bộ nhớ instance để dự phòng khi trang đích phản hồi chậm hoặc lỗi
+let lastGoodM3U = null;
+let lastGoodAt = 0;
 
 // Tiền biên dịch regex & sắp xếp một lần duy nhất ở cấp module
 const SORTED_LEAGUES = Array.from(new Set(KNOWN_LEAGUES)).sort((a, b) => b.length - a.length);
@@ -317,53 +341,90 @@ function parseHtmlAnchorMatches(html, addMatchToDict) {
     }
 }
 
+async function fetchWithTimeout(url, timeoutMs) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, {
+            signal: controller.signal,
+            headers: REQUEST_HEADERS
+        });
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
+
+async function fetchTargetHtmlWithRetry() {
+    let lastError = null;
+
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        const timeoutMs = attempt === 0 ? FETCH_TIMEOUT_MS : RETRY_TIMEOUT_MS;
+        const startedAt = Date.now();
+        try {
+            const response = await fetchWithTimeout(TARGET_URL, timeoutMs);
+            const elapsedMs = Date.now() - startedAt;
+
+            if (!response.ok) {
+                console.warn(`[xoiche] HTTP ${response.status} sau ${elapsedMs}ms (lần ${attempt + 1})`);
+                if (response.status >= 500 && attempt < MAX_RETRIES) {
+                    continue;
+                }
+                return { ok: false, reason: `HTTP_${response.status}`, html: null };
+            }
+
+            const html = await response.text();
+            return { ok: true, reason: "OK", html };
+        } catch (err) {
+            const elapsedMs = Date.now() - startedAt;
+            lastError = err;
+            const reason = err && err.name === "AbortError" ? "TIMEOUT" : "FETCH_ERROR";
+            console.warn(`[xoiche] ${reason} sau ${elapsedMs}ms (lần ${attempt + 1}): ${err && err.message ? err.message : err}`);
+        }
+    }
+
+    return {
+        ok: false,
+        reason: lastError && lastError.name === "AbortError" ? "TIMEOUT" : "FETCH_ERROR",
+        html: null
+    };
+}
+
+function getStaleFallbackIfAvailable(res, reason) {
+    const now = Date.now();
+    if (lastGoodM3U && (now - lastGoodAt) <= STALE_FALLBACK_MAX_AGE_MS) {
+        const ageSec = Math.round((now - lastGoodAt) / 1000);
+        console.warn(`[xoiche] Dùng cache dự phòng (${ageSec}s) do ${reason}`);
+        res.setHeader('Cache-Control', 's-maxage=15, stale-while-revalidate=15');
+        res.setHeader('X-Xoiche-Fallback', `stale-${ageSec}s`);
+        return lastGoodM3U;
+    }
+    return null;
+}
+
 module.exports = async function handler(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Cache-Control', 's-maxage=120, stale-while-revalidate=60');
 
     if (req.method === 'OPTIONS') {
         return res.status(200).end();
     }
 
     const fallbackM3U = `#EXTM3U\n\n#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}", Không tìm thấy trận đấu nào hoặc trang đích phản hồi chậm.\nhttp://invalid`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
     try {
-        let response;
-        try {
-            response = await fetch(TARGET_URL, {
-                signal: controller.signal,
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-                    'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
-                    'Accept-Encoding': 'gzip, deflate, br',
-                    'Referer': 'https://xoiche.live/',
-                    'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-                    'Sec-Ch-Ua-Mobile': '?0',
-                    'Sec-Ch-Ua-Platform': '"Windows"',
-                    'Sec-Fetch-Dest': 'document',
-                    'Sec-Fetch-Mode': 'navigate',
-                    'Sec-Fetch-Site': 'same-origin',
-                    'Sec-Fetch-User': '?1',
-                    'Upgrade-Insecure-Request': '1'
-                }
-            });
-        } catch (_) {
+        const fetchResult = await fetchTargetHtmlWithRetry();
+        if (!fetchResult.ok || !fetchResult.html) {
+            const stale = getStaleFallbackIfAvailable(res, fetchResult.reason);
+            if (stale) {
+                return res.end(stale);
+            }
+            res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=15');
             return res.end(fallbackM3U);
-        } finally {
-            clearTimeout(timeoutId);
         }
 
-        if (!response.ok) {
-            return res.end("#EXTM3U\n");
-        }
-
-        const html = await response.text();
+        const html = fetchResult.html;
         const mainSiteLogo = extractMainLogo(html);
         const matchDict = {};
 
@@ -434,12 +495,29 @@ module.exports = async function handler(req, res) {
             }
         }
 
-        const finalM3U = results.length === 0
-            ? `#EXTM3U\n\n#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}", Không tìm thấy trận đấu nào.\nhttp://invalid`
-            : `#EXTM3U\n\n${results.join("\n\n")}`;
+        if (results.length === 0) {
+            console.warn("[xoiche] Phân tích ra 0 trận đấu từ HTML");
+            const stale = getStaleFallbackIfAvailable(res, "EMPTY_MATCHES");
+            if (stale) {
+                return res.end(stale);
+            }
+            res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=15');
+            return res.end(`#EXTM3U\n\n#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}", Không tìm thấy trận đấu nào.\nhttp://invalid`);
+        }
 
+        const finalM3U = `#EXTM3U\n\n${results.join("\n\n")}`;
+        lastGoodM3U = finalM3U;
+        lastGoodAt = Date.now();
+
+        res.setHeader('Cache-Control', 's-maxage=120, stale-while-revalidate=60');
         return res.end(finalM3U);
-    } catch (_) {
+    } catch (err) {
+        console.warn(`[xoiche] Lỗi không mong đợi: ${err && err.message ? err.message : err}`);
+        const stale = getStaleFallbackIfAvailable(res, "UNEXPECTED_ERROR");
+        if (stale) {
+            return res.end(stale);
+        }
+        res.setHeader('Cache-Control', 's-maxage=10, stale-while-revalidate=15');
         return res.end(fallbackM3U);
     }
 };
