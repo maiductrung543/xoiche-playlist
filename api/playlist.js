@@ -80,7 +80,7 @@ const TEAM_ALIAS_MAP = {
 const GARBAGE_WORDS = [
     "Nghỉ giữa hiệp", "Nghỉ giữa trận", "Đang diễn ra", "Đang đá",
     "Hiệp 1", "Hiệp 2", "HT", "FT", "CƯỢC", "FB88", "8Xbet", "SV368",
-    "Nhà đài", "Tất cả", "Trận hot", "BLV"
+    "Nhà đài", "Tất cả", "Trận hot", "BLV", "Khầy"
 ];
 
 const REQUEST_HEADERS = {
@@ -179,6 +179,11 @@ function extractCleanTeam(teamStr) {
         .replace(/^\d{1,2}[:\-]?\d{0,2}\s*/g, '')
         .replace(/\bBLV\b/gi, '')
         .replace(/^AD\s+/i, '');
+
+    for (const gRegex of GARBAGE_REGEXES) {
+        gRegex.lastIndex = 0;
+        clean = clean.replace(gRegex, ' ');
+    }
 
     clean = ultraClean(clean);
 
