@@ -8,6 +8,8 @@ const DEFAULT_GROUP_TITLE = "Xôi Chè TV";
 const DEFAULT_LOGO = "https://cdn-icons-png.flaticon.com/512/8112/8112602.png";
 const VLC_USER_AGENT =
     "#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+const VLC_REFERRER =
+    "#EXTVLCOPT:http-referrer=https://xoiche.live/";
 
 const BLV_STREAM_MAP = {
     "KaKa": "https://luong.phaohoa.live/live/phaohoa7/index.m3u8",
@@ -80,7 +82,7 @@ const TEAM_ALIAS_MAP = {
 const GARBAGE_WORDS = [
     "Nghỉ giữa hiệp", "Nghỉ giữa trận", "Đang diễn ra", "Đang đá",
     "Hiệp 1", "Hiệp 2", "HT", "FT", "CƯỢC", "FB88", "8Xbet", "SV368",
-    "Nhà đài", "Tất cả", "Trận hot", "BLV", "Khầy"
+    "Nhà đài", "Tất cả", "Trận hot", "BLV"
 ];
 
 const REQUEST_HEADERS = {
@@ -179,11 +181,6 @@ function extractCleanTeam(teamStr) {
         .replace(/^\d{1,2}[:\-]?\d{0,2}\s*/g, '')
         .replace(/\bBLV\b/gi, '')
         .replace(/^AD\s+/i, '');
-
-    for (const gRegex of GARBAGE_REGEXES) {
-        gRegex.lastIndex = 0;
-        clean = clean.replace(gRegex, ' ');
-    }
 
     clean = ultraClean(clean);
 
@@ -490,12 +487,12 @@ module.exports = async function handler(req, res) {
                 for (const blv of data.blvs) {
                     const streamUrl = BLV_STREAM_MAP[blv] || data.fallbackUrl;
                     results.push(
-                        `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timePrefix}${data.teams} (BLV ${blv})\n${VLC_USER_AGENT}\n${streamUrl}`
+                        `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timePrefix}${data.teams} (BLV ${blv})\n${VLC_USER_AGENT}\n${VLC_REFERRER}\n${streamUrl}`
                     );
                 }
             } else {
                 results.push(
-                    `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${timePrefix}${data.teams}\n${VLC_USER_AGENT}\n${data.fallbackUrl}`
+                    `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${timePrefix}${data.teams}\n${VLC_USER_AGENT}\n${VLC_REFERRER}\n${data.fallbackUrl}`
                 );
             }
         }
