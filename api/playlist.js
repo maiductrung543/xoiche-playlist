@@ -11,6 +11,19 @@ const PROXY_USER_AGENT =
 const PROXY_REFERER = "https://xoiche.live/";
 const PROXY_ORIGIN = "https://xoiche.live";
 
+// Cache tạm cho segment/key/variant trong RAM (giảm RTT khi chuyển kênh/tua)
+const SEGMENT_CACHE_TTL_MS = 12 * 1000;
+const SEGMENT_CACHE_MAX_ITEMS = 80;
+const segmentCache = new Map();
+
+// Cache siêu ngắn cho playlist .m3u8 (giảm trễ so với no-store hoàn toàn)
+const M3U8_CACHE_TTL_MS = 1500;
+const M3U8_CACHE_MAX_ITEMS = 40;
+const m3u8Cache = new Map();
+
+// Host có thể thử chạy thẳng nếu không bị chặn (hiện mặc định proxy hết để an toàn trên iOS)
+const DIRECT_ALLOW_HOSTS = new Set([]);
+
 const BLV_STREAM_MAP = {
     "KaKa": "https://luong.phaohoa.live/live/phaohoa7/index.m3u8",
     "Tiểu Mây": "https://luong.phaohoa.live/live/phaohoa9/index.m3u8",
@@ -133,6 +146,27 @@ function escapeRegExp(str) {
     return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function setBoundedCache(cacheMap, key, value, maxItems) {
+    if (cacheMap.has(key)) {
+        cacheMap.delete(key);
+    }
+    cacheMap.set(key, value);
+    if (cacheMap.size > maxItems) {
+        const oldestKey = cacheMap.keys().next().value;
+        cacheMap.delete(oldestKey);
+    }
+}
+
+function getCacheEntry(cacheMap, key, ttlMs) {
+    const entry = cacheMap.get(key);
+    if (!entry) return null;
+    if ((Date.now() - entry.at) > ttlMs) {
+        cacheMap.delete(key);
+        return null;
+    }
+    return entry;
+}
+
 function getProxyEndpointBase(req) {
     const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
     const host = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
@@ -144,6 +178,16 @@ function buildProxiedUrl(proxyBase, targetStreamUrl) {
     return `${proxyBase}?proxy=1&url=${encodeURIComponent(targetStreamUrl)}`;
 }
 
+function shouldProxyStream(streamUrl) {
+    try {
+        const parsed = new URL(streamUrl);
+        if (DIRECT_ALLOW_HOSTS.has(parsed.hostname)) return false;
+    } catch (_) {
+        // Bỏ qua nếu URL không hợp lệ
+    }
+    return true;
+}
+
 function rewriteM3U8Playlist(playlistText, baseUrl, proxyBase) {
     const lines = playlistText.split(/\r?\n/);
     return lines.map(line => {
@@ -151,7 +195,6 @@ function rewriteM3U8Playlist(playlistText, baseUrl, proxyBase) {
         if (!trimmed) return line;
 
         if (trimmed.startsWith('#')) {
-            // Rewrite URI="..." trong các thẻ như #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA
             return line.replace(/URI="([^"]+)"/gi, (_, uri) => {
                 try {
                     const absolute = new URL(uri, baseUrl).href;
@@ -162,7 +205,6 @@ function rewriteM3U8Playlist(playlistText, baseUrl, proxyBase) {
             });
         }
 
-        // Rewrite dòng URL segment (.ts / .m4s) hoặc variant playlist (.m3u8)
         try {
             const absolute = new URL(trimmed, baseUrl).href;
             return buildProxiedUrl(proxyBase, absolute);
@@ -179,6 +221,28 @@ async function handleStreamProxy(req, res, targetUrl) {
     }
 
     const proxyBase = getProxyEndpointBase(req);
+    const isLikelyM3U8 = targetUrl.toLowerCase().includes('.m3u8');
+
+    // Kiểm tra cache ngắn cho .m3u8
+    if (isLikelyM3U8) {
+        const cachedM3U8 = getCacheEntry(m3u8Cache, targetUrl, M3U8_CACHE_TTL_MS);
+        if (cachedM3U8) {
+            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+            res.setHeader('Cache-Control', 'public, max-age=1, s-maxage=1, stale-while-revalidate=2');
+            res.setHeader('X-Proxy-Cache', 'HIT-M3U8');
+            return res.end(cachedM3U8.rewritten);
+        }
+    } else {
+        // Kiểm tra cache cho segment / key
+        const cachedSeg = getCacheEntry(segmentCache, targetUrl, SEGMENT_CACHE_TTL_MS);
+        if (cachedSeg) {
+            res.setHeader('Content-Type', cachedSeg.contentType);
+            res.setHeader('Cache-Control', 'public, max-age=15, s-maxage=30, stale-while-revalidate=30');
+            res.setHeader('X-Proxy-Cache', 'HIT-SEG');
+            return res.end(cachedSeg.buffer);
+        }
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
@@ -189,7 +253,8 @@ async function handleStreamProxy(req, res, targetUrl) {
                 'User-Agent': PROXY_USER_AGENT,
                 'Referer': PROXY_REFERER,
                 'Origin': PROXY_ORIGIN,
-                'Accept': '*/*'
+                'Accept': '*/*',
+                'Connection': 'keep-alive'
             }
         });
 
@@ -200,22 +265,32 @@ async function handleStreamProxy(req, res, targetUrl) {
 
         const contentType = upstreamRes.headers.get('content-type') || '';
         const isM3U8 =
-            targetUrl.toLowerCase().includes('.m3u8') ||
+            isLikelyM3U8 ||
             contentType.includes('mpegurl') ||
             contentType.includes('application/x-mpegurl');
 
         if (isM3U8) {
             const text = await upstreamRes.text();
             const rewritten = rewriteM3U8Playlist(text, upstreamRes.url || targetUrl, proxyBase);
+            setBoundedCache(m3u8Cache, targetUrl, { rewritten, at: Date.now() }, M3U8_CACHE_MAX_ITEMS);
             res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Cache-Control', 'public, max-age=1, s-maxage=1, stale-while-revalidate=2');
+            res.setHeader('X-Proxy-Cache', 'MISS-M3U8');
             return res.end(rewritten);
         }
 
         const arrayBuffer = await upstreamRes.arrayBuffer();
         const buffer = Buffer.from(arrayBuffer);
-        res.setHeader('Content-Type', contentType || 'video/MP2T');
-        res.setHeader('Cache-Control', 'public, max-age=10');
+        const safeContentType = contentType || 'video/MP2T';
+        setBoundedCache(
+            segmentCache,
+            targetUrl,
+            { buffer, contentType: safeContentType, at: Date.now() },
+            SEGMENT_CACHE_MAX_ITEMS
+        );
+        res.setHeader('Content-Type', safeContentType);
+        res.setHeader('Cache-Control', 'public, max-age=15, s-maxage=30, stale-while-revalidate=30');
+        res.setHeader('X-Proxy-Cache', 'MISS-SEG');
         return res.end(buffer);
     } catch (err) {
         console.warn(`[xoiche-proxy] Lỗi proxy ${targetUrl}: ${err && err.message ? err.message : err}`);
@@ -585,12 +660,12 @@ module.exports = async function handler(req, res) {
             if (data.blvs.length > 0) {
                 for (const blv of data.blvs) {
                     const rawStreamUrl = BLV_STREAM_MAP[blv] || data.fallbackUrl;
-                    const proxiedUrl = rawStreamUrl.includes('.m3u8')
+                    const finalUrl = (rawStreamUrl.includes('.m3u8') && shouldProxyStream(rawStreamUrl))
                         ? buildProxiedUrl(proxyBase, rawStreamUrl)
                         : rawStreamUrl;
 
                     results.push(
-                        `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timePrefix}${data.teams} (BLV ${blv})\n${proxiedUrl}`
+                        `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timePrefix}${data.teams} (BLV ${blv})\n${finalUrl}`
                     );
                 }
             } else {
