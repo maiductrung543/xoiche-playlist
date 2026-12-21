@@ -6,10 +6,10 @@ const STALE_FALLBACK_MAX_AGE_MS = 20 * 60 * 1000; // 20 phút
 
 const DEFAULT_GROUP_TITLE = "Xôi Chè TV";
 const DEFAULT_LOGO = "https://cdn-icons-png.flaticon.com/512/8112/8112602.png";
-const VLC_USER_AGENT =
-    "#EXTVLCOPT:http-user-agent=Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
-const VLC_REFERRER =
-    "#EXTVLCOPT:http-referrer=https://xoiche.live/";
+const PROXY_USER_AGENT =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+const PROXY_REFERER = "https://xoiche.live/";
+const PROXY_ORIGIN = "https://xoiche.live";
 
 const BLV_STREAM_MAP = {
     "KaKa": "https://luong.phaohoa.live/live/phaohoa7/index.m3u8",
@@ -131,6 +131,99 @@ const EMOJI_REGEX = /[\u{1F300}-\u{1F5FF}\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\
 
 function escapeRegExp(str) {
     return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getProxyEndpointBase(req) {
+    const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+    const host = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const rawPath = (req.url || '/').split('?')[0] || '/';
+    return `${proto}://${host}${rawPath}`;
+}
+
+function buildProxiedUrl(proxyBase, targetStreamUrl) {
+    return `${proxyBase}?proxy=1&url=${encodeURIComponent(targetStreamUrl)}`;
+}
+
+function rewriteM3U8Playlist(playlistText, baseUrl, proxyBase) {
+    const lines = playlistText.split(/\r?\n/);
+    return lines.map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+
+        if (trimmed.startsWith('#')) {
+            // Rewrite URI="..." trong các thẻ như #EXT-X-KEY, #EXT-X-MAP, #EXT-X-MEDIA
+            return line.replace(/URI="([^"]+)"/gi, (_, uri) => {
+                try {
+                    const absolute = new URL(uri, baseUrl).href;
+                    return `URI="${buildProxiedUrl(proxyBase, absolute)}"`;
+                } catch (_) {
+                    return `URI="${uri}"`;
+                }
+            });
+        }
+
+        // Rewrite dòng URL segment (.ts / .m4s) hoặc variant playlist (.m3u8)
+        try {
+            const absolute = new URL(trimmed, baseUrl).href;
+            return buildProxiedUrl(proxyBase, absolute);
+        } catch (_) {
+            return line;
+        }
+    }).join('\n');
+}
+
+async function handleStreamProxy(req, res, targetUrl) {
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+        res.statusCode = 400;
+        return res.end('Invalid proxy target URL');
+    }
+
+    const proxyBase = getProxyEndpointBase(req);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+
+    try {
+        const upstreamRes = await fetch(targetUrl, {
+            signal: controller.signal,
+            headers: {
+                'User-Agent': PROXY_USER_AGENT,
+                'Referer': PROXY_REFERER,
+                'Origin': PROXY_ORIGIN,
+                'Accept': '*/*'
+            }
+        });
+
+        if (!upstreamRes.ok) {
+            res.statusCode = upstreamRes.status;
+            return res.end(`Upstream error: ${upstreamRes.status}`);
+        }
+
+        const contentType = upstreamRes.headers.get('content-type') || '';
+        const isM3U8 =
+            targetUrl.toLowerCase().includes('.m3u8') ||
+            contentType.includes('mpegurl') ||
+            contentType.includes('application/x-mpegurl');
+
+        if (isM3U8) {
+            const text = await upstreamRes.text();
+            const rewritten = rewriteM3U8Playlist(text, upstreamRes.url || targetUrl, proxyBase);
+            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            return res.end(rewritten);
+        }
+
+        const arrayBuffer = await upstreamRes.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        res.setHeader('Content-Type', contentType || 'video/MP2T');
+        res.setHeader('Cache-Control', 'public, max-age=10');
+        return res.end(buffer);
+    } catch (err) {
+        console.warn(`[xoiche-proxy] Lỗi proxy ${targetUrl}: ${err && err.message ? err.message : err}`);
+        res.statusCode = 502;
+        return res.end('Proxy fetch failed');
+    } finally {
+        clearTimeout(timeoutId);
+    }
 }
 
 function decodeHTMLEntities(text) {
@@ -407,12 +500,18 @@ module.exports = async function handler(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
 
     if (req.method === 'OPTIONS') {
         return res.status(200).end();
     }
 
+    // Xử lý chế độ proxy luồng: ?proxy=1&url=<encoded_url>
+    if (req.query && req.query.proxy === '1' && req.query.url) {
+        return handleStreamProxy(req, res, String(req.query.url));
+    }
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    const proxyBase = getProxyEndpointBase(req);
     const fallbackM3U = `#EXTM3U\n\n#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}", Không tìm thấy trận đấu nào hoặc trang đích phản hồi chậm.\nhttp://invalid`;
 
     try {
@@ -485,14 +584,18 @@ module.exports = async function handler(req, res) {
 
             if (data.blvs.length > 0) {
                 for (const blv of data.blvs) {
-                    const streamUrl = BLV_STREAM_MAP[blv] || data.fallbackUrl;
+                    const rawStreamUrl = BLV_STREAM_MAP[blv] || data.fallbackUrl;
+                    const proxiedUrl = rawStreamUrl.includes('.m3u8')
+                        ? buildProxiedUrl(proxyBase, rawStreamUrl)
+                        : rawStreamUrl;
+
                     results.push(
-                        `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timePrefix}${data.teams} (BLV ${blv})\n${VLC_USER_AGENT}\n${VLC_REFERRER}\n${streamUrl}`
+                        `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${hotPrefix}${timePrefix}${data.teams} (BLV ${blv})\n${proxiedUrl}`
                     );
                 }
             } else {
                 results.push(
-                    `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${timePrefix}${data.teams}\n${VLC_USER_AGENT}\n${VLC_REFERRER}\n${data.fallbackUrl}`
+                    `#EXTINF:-1 group-title="${DEFAULT_GROUP_TITLE}" tvg-logo="${mainSiteLogo}", ${timePrefix}${data.teams}\n${data.fallbackUrl}`
                 );
             }
         }
